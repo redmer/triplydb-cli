@@ -1,0 +1,10 @@
+--default-access-level <access-level>
+--default-graph-name <graph>
+--http-proxy <proxy>
+--https-proxy <proxy>
+--mode <mode>
+-a, --account <account>
+-d, --dataset <dataset>
+-h, --help
+-t, --token <token>
+-u, --url <url>

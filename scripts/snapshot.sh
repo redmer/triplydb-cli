@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# snapshot.sh — build the triplydb Docker image, extract all verb/subcommand
-# help texts, diff them against committed snapshots in snapshots/, and report
-# any changes.
+# snapshot.sh — check the upstream triplydb binary, build the Docker image,
+# extract all verb/subcommand help texts and verb options, diff them against
+# committed snapshots in snapshots/, and report any changes.
 #
 # Usage:
 #   scripts/snapshot.sh [--update]
@@ -18,7 +18,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SNAPSHOT_DIR="$REPO_ROOT/snapshots"
+BINARY_URL="https://static.triply.cc/cli/triplydb-linux"
 IMAGE="triplydb-cli-snapshot-test"
+PLATFORM="linux/amd64"
 UPDATE=false
 
 for arg in "$@"; do
@@ -28,11 +30,38 @@ for arg in "$@"; do
   esac
 done
 
+# Helper: extract normalized sorted options (one per line) from a verb's --help output
+extract_options() {
+  awk '/^[[:space:]]+-/ {
+    sub(/^[[:space:]]+/, "");
+    sub(/[[:space:]]{2,}.*$/, "");
+    print
+  }' | sort
+}
+
+# ---------------------------------------------------------------------------
+# 0. Check upstream binary HTTP metadata (ETag / Last-Modified / Content-Length)
+# ---------------------------------------------------------------------------
+echo "==> Checking upstream binary metadata..."
+BINARY_META=$(curl -fsIL "$BINARY_URL" | tr -d '\r' | awk -F': *' '
+  BEGIN { IGNORECASE = 1 }
+  /^(etag|last-modified|content-length):/ {
+    key = tolower($1)
+    val = substr($0, length($1) + 3)
+    vals[key] = val
+  }
+  END {
+    if ("etag" in vals)           print "etag: " vals["etag"]
+    if ("last-modified" in vals)  print "last-modified: " vals["last-modified"]
+    if ("content-length" in vals) print "content-length: " vals["content-length"]
+  }
+')
+
 # ---------------------------------------------------------------------------
 # 1. Build the image so we always test the latest downloaded binary
 # ---------------------------------------------------------------------------
-echo "==> Building Docker image..."
-docker build -q -t "$IMAGE" "$REPO_ROOT"
+echo "==> Building Docker image ($PLATFORM)..."
+docker build --platform "$PLATFORM" -q -t "$IMAGE" "$REPO_ROOT"
 
 # ---------------------------------------------------------------------------
 # 2. Run --help and extract the list of subcommand verbs
@@ -44,7 +73,7 @@ docker build -q -t "$IMAGE" "$REPO_ROOT"
 #     upload-asset      Upload binary assets …
 # We extract the first word on each such line.
 echo "==> Extracting verb list..."
-RAW_HELP=$(docker run --rm "$IMAGE" --help 2>&1 | tr -d '\r' || true)
+RAW_HELP=$(docker run --rm --platform "$PLATFORM" "$IMAGE" --help 2>&1 | tr -d '\r' || true)
 VERBS=$(echo "$RAW_HELP" \
   | awk '/^[[:space:]]+[a-z]/ && !/^[[:space:]]+-/ { print $1 }' \
   | grep -v '^help$' \
@@ -63,12 +92,16 @@ mkdir -p "$SNAPSHOT_DIR"
 # ---------------------------------------------------------------------------
 if [ "$UPDATE" = true ]; then
   echo "==> Writing updated snapshots..."
+  printf '%s\n' "$BINARY_META" > "$SNAPSHOT_DIR/binary-meta.txt"
+  echo "  wrote snapshots/binary-meta.txt"
   printf '%s\n' "$VERBS" > "$SNAPSHOT_DIR/verbs.txt"
   echo "  wrote snapshots/verbs.txt"
   while IFS= read -r verb; do
-    docker run --rm "$IMAGE" "$verb" --help 2>&1 | tr -d '\r' \
-      > "$SNAPSHOT_DIR/${verb}.txt" || true
+    VERB_HELP=$(docker run --rm --platform "$PLATFORM" "$IMAGE" "$verb" --help 2>&1 | tr -d '\r' || true)
+    printf '%s\n' "$VERB_HELP" > "$SNAPSHOT_DIR/${verb}.txt"
     echo "  wrote snapshots/${verb}.txt"
+    printf '%s\n' "$VERB_HELP" | extract_options > "$SNAPSHOT_DIR/${verb}.options.txt"
+    echo "  wrote snapshots/${verb}.options.txt"
   done <<< "$VERBS"
   echo "==> Done. Commit the updated files in snapshots/ to record the new baseline."
   exit 0
@@ -80,7 +113,23 @@ fi
 CHANGED=false
 DIFF_OUTPUT=""
 
-# 4a. Verb list
+# 4a. Upstream binary metadata
+META_SNAPSHOT="$SNAPSHOT_DIR/binary-meta.txt"
+if [ ! -f "$META_SNAPSHOT" ]; then
+  echo "WARNING: $META_SNAPSHOT does not exist. Run with --update to create an initial baseline."
+  CHANGED=true
+  DIFF_OUTPUT+=$'\n'"### snapshots/binary-meta.txt (new — no baseline)"$'\n''```'$'\n'"$BINARY_META"$'\n''```'$'\n'
+else
+  META_DIFF=$(diff --label "snapshots/binary-meta.txt (baseline)" \
+                   --label "snapshots/binary-meta.txt (current)" \
+                   -u "$META_SNAPSHOT" <(echo "$BINARY_META") || true)
+  if [ -n "$META_DIFF" ]; then
+    CHANGED=true
+    DIFF_OUTPUT+=$'\n'"### snapshots/binary-meta.txt"$'\n''```diff'$'\n'"$META_DIFF"$'\n''```'$'\n'
+  fi
+fi
+
+# 4b. Verb list
 VERBS_SNAPSHOT="$SNAPSHOT_DIR/verbs.txt"
 if [ ! -f "$VERBS_SNAPSHOT" ]; then
   echo "WARNING: $VERBS_SNAPSHOT does not exist. Run with --update to create an initial baseline."
@@ -97,7 +146,7 @@ else
   fi
 fi
 
-# 4b. Per-verb help
+# 4c. Per-verb help and options
 # Use the union of committed verbs and currently found verbs
 KNOWN_VERBS=()
 if [ -f "$VERBS_SNAPSHOT" ]; then
@@ -111,7 +160,22 @@ done <<< "$VERBS"
 
 for verb in "${KNOWN_VERBS[@]}"; do
   VERB_SNAPSHOT="$SNAPSHOT_DIR/${verb}.txt"
-  CURRENT_HELP=$(docker run --rm "$IMAGE" "$verb" --help 2>&1 | tr -d '\r' || true)
+  OPTIONS_SNAPSHOT="$SNAPSHOT_DIR/${verb}.options.txt"
+  CURRENT_HELP=$(docker run --rm --platform "$PLATFORM" "$IMAGE" "$verb" --help 2>&1 | tr -d '\r' || true)
+  CURRENT_OPTIONS=$(printf '%s\n' "$CURRENT_HELP" | extract_options)
+
+  if [ ! -f "$OPTIONS_SNAPSHOT" ]; then
+    CHANGED=true
+    DIFF_OUTPUT+=$'\n'"### snapshots/${verb}.options.txt (new — no baseline)"$'\n''```'$'\n'"$CURRENT_OPTIONS"$'\n''```'$'\n'
+  else
+    OPTIONS_DIFF=$(diff --label "snapshots/${verb}.options.txt (baseline)" \
+                        --label "snapshots/${verb}.options.txt (current)" \
+                        -u "$OPTIONS_SNAPSHOT" <(echo "$CURRENT_OPTIONS") || true)
+    if [ -n "$OPTIONS_DIFF" ]; then
+      CHANGED=true
+      DIFF_OUTPUT+=$'\n'"### snapshots/${verb}.options.txt"$'\n''```diff'$'\n'"$OPTIONS_DIFF"$'\n''```'$'\n'
+    fi
+  fi
 
   if [ ! -f "$VERB_SNAPSHOT" ]; then
     CHANGED=true
