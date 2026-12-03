@@ -46,6 +46,7 @@ jobs:
                     gh issue create \
                       --repo "$GITHUB_REPOSITORY" \
                       --title "$TITLE" \
+                      --assignee redmer \
                       --label "upstream-change" \
                       --body-file snapshot-diff.md
                     echo "Issue created."
